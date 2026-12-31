@@ -1,0 +1,8 @@
+/// Checks `rsa` against every Wycheproof vector for RS256, RS384 and RS512: see `src/main.blood`.
+Package {
+    name: "rsa_wycheproof"
+    src: "src"
+    entry: "rsa_wycheproof.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "rsa", source: .Path { path: ".." } }]
+}

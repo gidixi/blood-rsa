@@ -1,0 +1,86 @@
+/// Reads one JSON request a line and answers one line each: a signature in hex, `true` or `false`
+/// for a check, or `error` and the reason.
+namespace rsa_cross
+
+@derive(std.Json)
+priv struct Request {
+    priv op: str
+    priv hash: str
+    priv pem: str
+    priv msg: str
+    priv arg: str
+}
+
+/// A request the harness got wrong: answered as such, never as a signature that fails.
+@derive(Copy)
+priv struct BadRequest {}
+
+priv fn bytes(s: str) -> Vec<u8> fails { BadRequest } { std.text.from_hex(s) catch { _ => fail BadRequest {} } }
+
+priv fn seed(s: str) -> [u8; 32] fails { BadRequest } {
+    let from = bytes(s)?
+    if from.len() != 32 { fail BadRequest {} }
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 { out[i] = from[i] }
+    out
+}
+
+priv fn alg(name: str) -> rsa.HashAlg fails { BadRequest } {
+    match name {
+        "sha256" => .Sha256
+        "sha384" => .Sha384
+        "sha512" => .Sha512
+        _ => fail BadRequest {}
+    }
+}
+
+priv fn sign(r: Request) -> str fails { rsa.KeyError, rsa.BadSignature, BadRequest } {
+    let key = rsa.PrivateKey.from_pem(r.pem)?
+    defer key.wipe()
+    let msg = bytes(r.msg)?
+    let sig = if r.op == "sign_pss" {
+        key.sign_pss(alg(r.hash)?, msg.view_of(), seed(r.arg)?)?
+    } else {
+        key.sign_pkcs1(alg(r.hash)?, msg.view_of())?
+    }
+    std.enc.hex_str(sig.view_of())
+}
+
+priv fn verify(r: Request) -> str fails { rsa.KeyError, rsa.BadSignature, BadRequest } {
+    let key = rsa.PublicKey.from_pem(r.pem)?
+    let msg = bytes(r.msg)?
+    let sig = bytes(r.arg)?
+    if r.op == "verify_pss" {
+        key.verify_pss(alg(r.hash)?, msg.view_of(), sig.view_of())?
+    } else {
+        key.verify_pkcs1(alg(r.hash)?, msg.view_of(), sig.view_of())?
+    }
+    "true"
+}
+
+priv fn answer(line: str) -> str {
+    try {
+        let r = std.json.decode<Request>(line)?
+        match r.op {
+            "sign_pkcs1" | "sign_pss" => sign(r)?
+            "verify_pkcs1" | "verify_pss" => verify(r)?
+            _ => "bad request"
+        }
+    } catch {
+        rsa.BadSignature { .. } => "false"
+        rsa.KeyError.BadPem => "error BadPem"
+        rsa.KeyError.EncryptedKey => "error EncryptedKey"
+        rsa.KeyError.UnsupportedKey => "error UnsupportedKey"
+        std.json.Bad { .. } => "bad request"
+        BadRequest { .. } => "bad request"
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let text = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        for line in text.lines() {
+            if !line.is_empty() { std.sys.Stdio.write_out("${answer(line)}\n")? }
+        }
+    }
+}

@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Pinned by digest: never touched.
+wycheproof/vectors/* -text linguist-vendored

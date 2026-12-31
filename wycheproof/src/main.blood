@@ -1,0 +1,119 @@
+/// Runs the PKCS#1 v1.5 files of Project Wycheproof through the public API, each file checked
+/// against the digest below first. From the root of the repository:
+///   blood run rsa_wycheproof.main -- wycheproof/vectors
+namespace rsa_wycheproof
+
+/// The commit of https://github.com/C2SP/wycheproof the files come from, unchanged.
+priv const REVISION: str = "cb2308fa39a7451e03405ef4796d62dc9924d82d"
+
+/// `skipped` tests belong to keys with e = 3, which `rsa` must refuse to read.
+priv struct Suite { priv name: str, priv sha256: str, priv tests: u64, priv skipped: u64 }
+
+priv const SUITES: [Suite; 12] = [
+    Suite { name: "rsa_signature_2048_sha256_test.json", sha256: "94a917b01ff50fb874cfc05bf29b4af44868d944a6558201cf18380da93fb393", tests: 259, skipped: 2 },
+    Suite { name: "rsa_signature_2048_sha384_test.json", sha256: "c571c105d261c0ff588a2888a529f152563fb3b77894b7620d4e4f8f934f2c1d", tests: 258, skipped: 0 },
+    Suite { name: "rsa_signature_2048_sha512_test.json", sha256: "16ea24b039905d054bdb6004f5fd179374e150b7b6d73a7ba654b6d00eab12ef", tests: 259, skipped: 1 },
+    Suite { name: "rsa_signature_3072_sha256_test.json", sha256: "0f5f18cabfaad3e2792e82f7e9882f8999049b456714de924b8a5e202f61ca43", tests: 259, skipped: 1 },
+    Suite { name: "rsa_signature_3072_sha384_test.json", sha256: "73499ee649d8fb703b3f0f455fa36f7682fde677c590a736958ebce05ab27dae", tests: 259, skipped: 0 },
+    Suite { name: "rsa_signature_3072_sha512_test.json", sha256: "09aa3336fdb7be216180ce944ca7b2a052e1de38c210435c19506327d4a36ebd", tests: 260, skipped: 1 },
+    Suite { name: "rsa_signature_4096_sha256_test.json", sha256: "957aca128e30bd02c8982f8ca482d6521d16683f4bbc3f193cdfd4c8f04bc667", tests: 258, skipped: 0 },
+    Suite { name: "rsa_signature_4096_sha384_test.json", sha256: "bc26f16b9fc9a90628864d3d1111ef48a4bd00b9d4870bfab88ff326e309e073", tests: 259, skipped: 0 },
+    Suite { name: "rsa_signature_4096_sha512_test.json", sha256: "9d6e67b1eb0d7040db411835238efd20e9302399a258bdff82de3f38e0f2855a", tests: 259, skipped: 0 },
+    Suite { name: "rsa_signature_8192_sha256_test.json", sha256: "86df4075b4ce5954726abfa00cc19ebe8b608d6d99094d5e123d6a3a86568bd9", tests: 258, skipped: 0 },
+    Suite { name: "rsa_signature_8192_sha384_test.json", sha256: "382c2795790021798099bc8e94d0f078ef1f78787f5c7a87aaa25b5556efacff", tests: 259, skipped: 0 },
+    Suite { name: "rsa_signature_8192_sha512_test.json", sha256: "c9e5463742d192b5ff1108538841d4d302fd799604a051d09db5f496f2f851f7", tests: 259, skipped: 0 },
+]
+
+@derive(std.Json, Default)
+priv struct File { priv numberOfTests: u64 = 0, priv testGroups: Vec<Group> = [] }
+
+@derive(std.Json, Default)
+priv struct Group { priv sha: str = "", priv publicKeyPem: str = "", priv publicKey: Numbers = Numbers {}, priv tests: Vec<Case> = [] }
+
+@derive(std.Json, Default)
+priv struct Numbers { priv modulus: str = "", priv publicExponent: str = "" }
+
+@derive(std.Json, Default)
+priv struct Case { priv tcId: u64 = 0, priv msg: str = "", priv sig: str = "", priv result: str = "", priv flags: Vec<str> = [] }
+
+priv struct Tally { priv passed: u64 = 0, priv skipped: u64 = 0, priv wrong: Vec<str> = [] }
+
+priv fn alg(name: str) -> Option<rsa.HashAlg> {
+    match name {
+        "SHA-256" => .Some(.Sha256)
+        "SHA-384" => .Some(.Sha384)
+        "SHA-512" => .Some(.Sha512)
+        _ => .None
+    }
+}
+
+priv fn accepts(key: rsa.PublicKey, hash: rsa.HashAlg, msg: [u8], sig: [u8]) -> bool {
+    try {
+        key.verify_pkcs1(hash, msg, sig)?
+        true
+    } catch { rsa.BadSignature { .. } => false }
+}
+
+/// What the test asks for. The one "acceptable" kind is a DigestInfo without its NULL: RFC 8017
+/// §9.2 has the signer write it, so `rsa` refuses the signature.
+priv fn wanted(c: Case) -> Option<bool> {
+    match c.result {
+        "valid" => .Some(true)
+        "invalid" => .Some(false)
+        "acceptable" => if c.flags.len() == 1 && c.flags[0] == "MissingNull" { .Some(false) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn run_group(g: Group, mut out: Tally) {
+    let .Some(hash) = alg(g.sha) else { out.wrong.push("unknown hash ${g.sha}"); return }
+    let key = try { rsa.PublicKey.from_pem(g.publicKeyPem)? } catch {
+        rsa.KeyError.UnsupportedKey if g.publicKey.publicExponent == "03" => { out.skipped += g.tests.len(); return }
+        err => { out.wrong.push("key refused: $err"); return }
+    }
+    if g.publicKey.publicExponent == "03" { out.wrong.push("a key with e = 3 was read"); return }
+    for c in g.tests {
+        let .Some(want) = wanted(c) else { out.wrong.push("test ${c.tcId}: unknown result ${c.result}"); continue }
+        let msg = std.text.from_hex(c.msg) ?? { out.wrong.push("test ${c.tcId}: bad hex"); continue }
+        let sig = std.text.from_hex(c.sig) ?? { out.wrong.push("test ${c.tcId}: bad hex"); continue }
+        if accepts(key, hash, msg, sig) == want { out.passed += 1 } else { out.wrong.push("test ${c.tcId}: wanted ${c.result}") }
+    }
+}
+
+priv fn run_suite(s: Suite, raw: [u8]) -> Tally {
+    let out = Tally {}
+    if std.enc.hex_str(std.crypto.sha256(raw)) != s.sha256 { out.wrong.push("not the pinned file"); return out }
+    let file = try { std.json.decode_bytes<File>(raw)? } catch { err => { out.wrong.push("not read: $err"); return out } }
+    for g in file.testGroups { run_group(g, mut out) }
+    // No test may go missing without a word.
+    if file.numberOfTests != s.tests || out.passed + out.skipped + out.wrong.len() != s.tests || out.skipped != s.skipped {
+        out.wrong.push("${out.passed} passed and ${out.skipped} skipped, of ${s.tests} with ${s.skipped} to skip")
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("usage: rsa_wycheproof VECTORS_DIR")
+            return 2
+        }
+        let passed: u64 = 0
+        let skipped: u64 = 0
+        let wrong: u64 = 0
+        for s in SUITES {
+            let raw = std.sys.Fs.read(std.path.join(args[0], s.name)) catch { err => {
+                std.sys.Stdio.eprintln("${s.name}: $err")
+                return 1
+            } }
+            let got = run_suite(s, raw)
+            passed += got.passed
+            skipped += got.skipped
+            wrong += got.wrong.len()
+            for w in got.wrong { std.sys.Stdio.eprintln("${s.name}: $w") }
+        }
+        std.sys.Stdio.eprintln("Wycheproof ${REVISION[0..12]}: ${SUITES.len} files, $passed passed, $skipped skipped, $wrong wrong")
+        if wrong == 0 { 0 } else { 1 }
+    }
+}

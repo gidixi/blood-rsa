@@ -1,0 +1,9 @@
+/// EARLY and UNAUDITED. Do not use in production.
+///
+/// `rsa`: RSA signatures (RFC 8017), RS256 and its relatives included, over `std` alone.
+Package {
+    name: "rsa"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

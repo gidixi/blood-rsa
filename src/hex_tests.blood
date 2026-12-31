@@ -1,0 +1,7 @@
+namespace rsa
+
+priv fn hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn is_hex(got: [u8], want: str) -> bool { std.bytes.eq(got, hex(want).view_of()) }
+
+priv fn holds_hex(got: std.bytes.Bytes, want: str) -> bool { is_hex(got.view_of(), want) }

@@ -1,0 +1,8 @@
+/// Compares `rsa` with Node: see `run.mjs`. It also shows the package used from outside.
+Package {
+    name: "rsa_cross"
+    src: "src"
+    entry: "rsa_cross.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "rsa", source: .Path { path: ".." } }]
+}

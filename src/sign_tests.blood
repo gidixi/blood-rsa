@@ -1,0 +1,218 @@
+/// From `pkg/tls` of Blood: the arithmetic under a signature.
+namespace rsa
+
+test "rsa_gt_pow2 checks strict greater-than at exact power-of-two boundaries" {
+    let v: [u64; 66] = [0; 66]
+    // 2^0 = 1: not > 2^0, 2 > 2^0.
+    v[0] = 1
+    assert !rsa_gt_pow2(v, 4, 0)
+    v[0] = 2
+    assert rsa_gt_pow2(v, 4, 0)
+    // 2^64 exact vs 2^64 + 1.
+    v[0] = 0; v[1] = 1
+    assert !rsa_gt_pow2(v, 4, 64)
+    v[0] = 1
+    assert rsa_gt_pow2(v, 4, 64)
+    // 2^924 boundary (2048-bit RSA half - 100): limb 14 bit 28.
+    let big: [u64; 66] = [0; 66]
+    big[14] = 1u64 << 28
+    assert !rsa_gt_pow2(big, 17, 924)
+    big[0] = 1
+    assert rsa_gt_pow2(big, 17, 924)
+    big[0] = 0; big[14] = 0; big[15] = 1
+    assert rsa_gt_pow2(big, 17, 924)
+    assert !rsa_gt_pow2(big, 14, 924)
+}
+
+priv fn rsrp_prime_verdict(v: u64) -> bool {
+    let x: [u64; 66] = [0; 66]
+    let rr: [u64; 66] = [0; 66]
+    x[0] = v
+    rsa_ct_rr(mut rr, x, 1)
+    rsa_ct_probable_prime(x, 1, rr, mont_n0inv(v))
+}
+
+test "rsa_ct_probable_prime accepts small primes and rejects small composites" {
+    // 3 and 37 equal fixed bases, which are swapped for one; 341 = 11 * 31 is a base-2 Fermat liar.
+    let primes: [u64; 4] = [3, 17, 37, 257]
+    let composites: [u64; 4] = [9, 15, 25, 341]
+    for i: u64 in 0..4 {
+        assert rsrp_prime_verdict(primes[i])
+        assert !rsrp_prime_verdict(composites[i])
+    }
+}
+
+test "rsa_ct_probable_prime rejects psi_12, a strong pseudoprime to every base up to 37" {
+    // psi_12 = 318665857834031151167461 = 399165290221 * 798330580441.
+    let x: [u64; 66] = [0; 66]
+    let rr: [u64; 66] = [0; 66]
+    x[0] = 0xe928_17f9_fc85_b7e5
+    x[1] = 0x437a
+    rsa_ct_rr(mut rr, x, 2)
+    assert !rsa_ct_probable_prime(x, 2, rr, mont_n0inv(x[0]))
+}
+
+test "rsa_ct_sample_blind_n, rsa_ct_blind_n_base, and rsa_ct_inv_crt_mod_n blind mod n and invert" {
+    // Small RSA key: p = 61, q = 53, n = 3233, e = 65537 (== 17 mod 3120), d = 2753, q_inv = 38.
+    let na: [u64; 66] = [0; 66]; na[0] = 3233
+    let pa: [u64; 66] = [0; 66]; pa[0] = 61
+    let qa: [u64; 66] = [0; 66]; qa[0] = 53
+    let qia: [u64; 66] = [0; 66]; qia[0] = 38
+    let dpa: [u64; 66] = [0; 66]; dpa[0] = 53
+    let dqa: [u64; 66] = [0; 66]; dqa[0] = 49
+    let da: [u64; 66] = [0; 66]; da[0] = 2753
+    let n0n: u64 = mont_n0inv(na[0])
+    let n0p: u64 = mont_n0inv(pa[0])
+    let n0q: u64 = mont_n0inv(qa[0])
+    let rrn: [u64; 66] = [0; 66]; rsa_pub_rr_n(mut rrn, na, 1, 12, n0n)
+    let rrn_ref: [u64; 66] = [0; 66]; rsa_ct_rr(mut rrn_ref, na, 1)
+    assert mont_eq(rrn, rrn_ref, 1)
+    let rrp: [u64; 66] = [0; 66]; rsa_ct_rr(mut rrp, pa, 1)
+    let rrq: [u64; 66] = [0; 66]; rsa_ct_rr(mut rrq, qa, 1)
+
+    let m: [u64; 66] = [0; 66]; m[0] = 1234
+    let e_bytes: [u8; 3] = [0x01, 0x00, 0x01]
+    let prk1: [u8; 32] = [0x11; 32]
+    let prk2: [u8; 32] = [0x22; 32]
+    let r1: [u64; 66] = [0; 66]; let rp1: [u64; 66] = [0; 66]; let rq1: [u64; 66] = [0; 66]
+    let r2: [u64; 66] = [0; 66]; let rp2: [u64; 66] = [0; 66]; let rq2: [u64; 66] = [0; 66]
+    assert rsa_ct_sample_blind_n(prk1, na, rrn, n0n, 1, pa, rrp, n0p, qa, rrq, n0q, 1, mut r1, mut rp1, mut rq1) == 1
+    assert rsa_ct_sample_blind_n(prk2, na, rrn, n0n, 1, pa, rrp, n0p, qa, rrq, n0q, 1, mut r2, mut rp2, mut rq2) == 1
+    // Boundary check: rsa_ct_mod_mont with all-ones 4-limb input (R^2 - 1) mod tiny odd m = 3 (k = 2)
+    // and high-bit-set 2-limb odd m (exercising top.hi + carry branches in CIOS and add-mod).
+    let m_small: [u64; 66] = [0; 66]; m_small[0] = 3
+    let rr_s: [u64; 66] = [0; 66]; rsa_ct_rr(mut rr_s, m_small, 2)
+    let a_max: [u64; 66] = [0; 66]
+    for i in 0..4 { a_max[i] = 0xffffffffffffffffu64 }
+    let got_s: [u64; 66] = [0; 66]; let ref_s: [u64; 66] = [0; 66]
+    rsa_ct_mod_mont(mut got_s, a_max, 4, m_small, 2, rr_s, mont_n0inv(3))
+    rsa_ct_mod_bits(mut ref_s, a_max, 256, m_small, 2)
+    assert mont_eq(got_s, ref_s, 66)
+    let m_hi: [u64; 66] = [0; 66]; m_hi[0] = 0xffffffffffffffc5u64; m_hi[1] = 0xffffffffffffffffu64
+    let rr_h: [u64; 66] = [0; 66]; rsa_ct_rr(mut rr_h, m_hi, 2)
+    let n0_h: u64 = mont_n0inv(m_hi[0])
+    rsa_ct_mod_mont(mut got_s, a_max, 4, m_hi, 2, rr_h, n0_h)
+    rsa_ct_mod_bits(mut ref_s, a_max, 256, m_hi, 2)
+    assert mont_eq(got_s, ref_s, 66)
+    // Genuine add-mod carry == 1: lo = m_hi - 1, hi = 2 -> t0 + t1 = (R - 60) + 118 = R + 58.
+    let a_cry: [u64; 66] = [0; 66]; a_cry[0] = m_hi[0] - 1; a_cry[1] = m_hi[1]; a_cry[2] = 2
+    rsa_ct_mod_mont(mut got_s, a_cry, 4, m_hi, 2, rr_h, n0_h)
+    rsa_ct_mod_bits(mut ref_s, a_cry, 256, m_hi, 2)
+    assert mont_eq(got_s, ref_s, 66)
+    // Cover a_limbs == 0, a_limbs < k, a_limbs == k with a >= m, and a_limbs > 2k fallback.
+    for al in [0u64, 1u64, 2u64, 5u64] {
+        let ax: [u64; 66] = [0; 66]
+        for i in 0..al { ax[i] = 0xffffffffffffffffu64 }
+        rsa_ct_mod_mont(mut got_s, ax, al, m_hi, 2, rr_h, n0_h)
+        rsa_ct_mod_bits(mut ref_s, ax, 64 * al, m_hi, 2)
+        assert mont_eq(got_s, ref_s, 66)
+    }
+    assert r1[0] >= 2 && r1[0] < 3233 && rp1[0] == r1[0] % 61 && rq1[0] == r1[0] % 53
+    assert rp1[0] != 0 && rq1[0] != 0 && r2[0] >= 2 && r2[0] < 3233 && r1[0] != r2[0]
+
+    let mb1: [u64; 66] = [0; 66]; let mb2: [u64; 66] = [0; 66]
+    rsa_ct_blind_n_base(r1, e_bytes, m, na, 1, rrn, n0n, mut mb1)
+    rsa_ct_blind_n_base(r2, e_bytes, m, na, 1, rrn, n0n, mut mb2)
+    assert mb1[0] != m[0] && mb2[0] != m[0] && mb1[0] != mb2[0]
+    let ea: [u64; 66] = [0; 66]; ea[0] = 65537
+    let re1: [u64; 66] = [0; 66]; rsa_ct_exp_mod_bits(mut re1, r1, ea, 17, na, 1, rrn, n0n)
+    assert mb1[0] == (m[0] * re1[0]) % 3233
+
+    let ri1: [u64; 66] = [0; 66]; let ri2: [u64; 66] = [0; 66]
+    rsa_ct_inv_crt_mod_n(prk1, rp1, rq1, pa, qa, qia, rrp, rrq, n0p, n0q, 1, 1, mut ri1)
+    rsa_ct_inv_crt_mod_n(prk2, rp2, rq2, pa, qa, qia, rrp, rrq, n0p, n0q, 1, 1, mut ri2)
+    assert (r1[0] * ri1[0]) % 3233 == 1 && (r2[0] * ri2[0]) % 3233 == 1 && ri1[0] != ri2[0]
+
+    // Corrupted q_inv yields a non-inverse that r * r_inv == 1 mod n catches.
+    let bad_qi: [u64; 66] = [0; 66]; bad_qi[0] = 39
+    let bad_ri: [u64; 66] = [0; 66]
+    rsa_ct_inv_crt_mod_n(prk1, rp1, rq1, pa, qa, bad_qi, rrp, rrq, n0p, n0q, 1, 1, mut bad_ri)
+    assert (r1[0] * bad_ri[0]) % 3233 != 1
+
+    // Full blinded CRT sign + unblind matches direct unblinded m^d mod n.
+    let cp: [u64; 66] = [0; 66]; cp[0] = mb1[0] % 61
+    let cq: [u64; 66] = [0; 66]; cq[0] = mb1[0] % 53
+    let m1: [u64; 66] = [0; 66]; rsa_ct_blind_exp_mod_p(mut m1, cp, dpa, pa, 1, rrp, n0p, prk1, "rsa blind b dp")
+    let m2: [u64; 66] = [0; 66]; rsa_ct_blind_exp_mod_p(mut m2, cq, dqa, qa, 1, rrq, n0q, prk1, "rsa blind b dq")
+    let sb: [u64; 66] = [0; 66]; rsa_ct_garner(mut sb, m1, m2, pa, qa, qia, rrp, n0p, 1, 1)
+    let want: [u64; 66] = [0; 66]; rsa_ct_exp_mod_bits(mut want, m, da, 12, na, 1, rrn, n0n)
+    assert (sb[0] * ri1[0]) % 3233 == want[0]
+}
+
+test "rsa_ct_exp_mod_bits matches modular power across ladder/window4 cutoff and unaligned bit widths" {
+    let na: [u64; 66] = [0; 66]; na[0] = 3233
+    let n0n: u64 = mont_n0inv(3233)
+    let rrn: [u64; 66] = [0; 66]; rsa_ct_rr(mut rrn, na, 1)
+    let m: [u64; 66] = [0; 66]; m[0] = 65
+    let cases: [(u64, u64, u64, u64); 14] = [
+        (0u64, 0x0u64, 0x0u64, 1u64),
+        (1u64, 0x0u64, 0x0u64, 1u64),
+        (1u64, 0x1u64, 0x0u64, 65u64),
+        (32u64, 0x80000005u64, 0x0u64, 2459u64),
+        (33u64, 0x100000001u64, 0x0u64, 2973u64),
+        (33u64, 0x1deadbeefu64, 0x0u64, 1890u64),
+        (34u64, 0x312345678u64, 0x0u64, 2962u64),
+        (35u64, 0x7fedcba98u64, 0x0u64, 3084u64),
+        (36u64, 0xf01234567u64, 0x0u64, 2947u64),
+        (37u64, 0x1589abcdefu64, 0x0u64, 161u64),
+        (64u64, 0x0u64, 0x0u64, 1u64),
+        (64u64, 0x123456789abcdefu64, 0x0u64, 243u64),
+        (65u64, 0xfedcba9876543210u64, 0x1u64, 301u64),
+        (66u64, 0x123456789abcdefu64, 0x3u64, 247u64),
+    ]
+    for i in 0..14 {
+        let (bits, lo, hi, want) = cases[i]
+        let ea: [u64; 66] = [0; 66]; ea[0] = lo; ea[1] = hi
+        let got: [u64; 66] = [0; 66]
+        rsa_ct_exp_mod_bits(mut got, m, ea, bits, na, 1, rrn, n0n)
+        assert got[0] == want
+    }
+}
+
+test "rsa_ct_sample_blind_n skips non-coprime candidates and fails closed when exhausted" {
+    let na: [u64; 66] = [0; 66]; na[0] = 15
+    let pa: [u64; 66] = [0; 66]; pa[0] = 3
+    let qa: [u64; 66] = [0; 66]; qa[0] = 5
+    let prefix: str = "rsa blind r n"
+    let info: [u8; 14] = [0; 14]
+    for i: u64 in 0..13 { info[i] = prefix.byte(i) }
+    let saw_first_try_ok: bool = false
+    let saw_retry_ok: bool = false
+    let saw_exhausted: bool = false
+    let n0n: u64 = mont_n0inv(na[0]); let n0p: u64 = mont_n0inv(pa[0]); let n0q: u64 = mont_n0inv(qa[0])
+    let rrn: [u64; 66] = [0; 66]; rsa_ct_rr(mut rrn, na, 1)
+    let rrp: [u64; 66] = [0; 66]; rsa_ct_rr(mut rrp, pa, 1)
+    let rrq: [u64; 66] = [0; 66]; rsa_ct_rr(mut rrq, qa, 1)
+    for s: u64 in 0..256 {
+        let prk: [u8; 32] = [0; 32]
+        prk[0] = s.to_u8()
+        // Compute attempt-0 candidate before calling rsa_ct_sample_blind_n.
+        let raw: [u8; 528] = [0; 528]
+        hkdf_expand(HashAlg.Sha256, prk, info, mut raw)
+        let rl: [u64; 66] = [0; 66]
+        let c0: [u64; 66] = [0; 66]
+        mont_load_be(mut rl, raw[0..24])
+        rsa_ct_mod_bits(mut c0, rl, 192, na, 1)
+        let c0_valid: bool = c0[0] >= 2 && c0[0] < 15 && c0[0] % 3 != 0 && c0[0] % 5 != 0
+
+        // Pre-fill outputs with non-zero sentinels to verify exhaustion zeroes all three.
+        let r: [u64; 66] = [0xdead_beefu64; 66]
+        let rp: [u64; 66] = [0xdead_beefu64; 66]
+        let rq: [u64; 66] = [0xdead_beefu64; 66]
+        let ok: u64 = rsa_ct_sample_blind_n(prk, na, rrn, n0n, 1, pa, rrp, n0p, qa, rrq, n0q, 1, mut r, mut rp, mut rq)
+        if c0_valid {
+            assert ok == 1 && r[0] == c0[0]
+            assert rp[0] == c0[0] % 3 && rq[0] == c0[0] % 5
+            saw_first_try_ok = true
+        } else if ok == 1 {
+            assert r[0] >= 2 && r[0] < 15 && r[0] % 3 != 0 && r[0] % 5 != 0
+            assert rp[0] == r[0] % 3 && rq[0] == r[0] % 5
+            saw_retry_ok = true
+        } else {
+            assert ok == 0
+            assert mont_is_zero(r, RSA_CT_LIMBS) == 1 && mont_is_zero(rp, RSA_CT_LIMBS) == 1 && mont_is_zero(rq, RSA_CT_LIMBS) == 1
+            saw_exhausted = true
+        }
+    }
+    assert saw_first_try_ok && saw_retry_ok && saw_exhausted
+}

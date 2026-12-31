@@ -1,0 +1,142 @@
+namespace rsa
+
+priv fn private_error(pem: str) -> Option<KeyError> {
+    try {
+        let key = PrivateKey.from_pem(pem)?
+        key.wipe()
+        .None
+    } catch { err => .Some(err) }
+}
+
+priv fn public_error(pem: str) -> Option<KeyError> {
+    try {
+        let _ = PublicKey.from_pem(pem)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+priv fn pkcs1_ok(key: PublicKey, hash: HashAlg, msg: str, sig: [u8]) -> bool {
+    try {
+        key.verify_pkcs1(hash, msg, sig)?
+        true
+    } catch { BadSignature { .. } => false }
+}
+
+priv fn pss_ok(key: PublicKey, hash: HashAlg, msg: str, sig: [u8]) -> bool {
+    try {
+        key.verify_pss(hash, msg, sig)?
+        true
+    } catch { BadSignature { .. } => false }
+}
+
+test "PKCS#1 v1.5 signatures are the ones OpenSSL makes" {
+    let key = PrivateKey.from_pem(KEY_PKCS8)?
+    defer key.wipe()
+    assert is_hex(key.sign_pkcs1(.Sha256, "hello")?.view_of(), SIG_256)
+    assert is_hex(key.sign_pkcs1(.Sha384, "hello")?.view_of(), SIG_384)
+    assert is_hex(key.sign_pkcs1(.Sha512, "hello")?.view_of(), SIG_512)
+    assert is_hex(key.sign_pkcs1(.Sha256, "")?.view_of(), SIG_EMPTY)
+}
+
+test "an RS256 token is the one Node makes" {
+    let key = PrivateKey.from_pem(KEY_PKCS8)?
+    defer key.wipe()
+    let sig = key.sign_pkcs1(.Sha256, JWT_INPUT)?
+    assert std.enc.base64_str(sig.view_of(), .UrlNoPad) == JWT_SIG
+}
+
+test "every PEM form of one key reads as the same key" {
+    let a = PrivateKey.from_pem(KEY_PKCS8)?
+    defer a.wipe()
+    let b = PrivateKey.from_pem(KEY_PKCS1)?
+    defer b.wipe()
+    let public = PublicKey.from_pem(KEY_PUBLIC)?
+    assert a.public() == public && b.public() == public
+    assert PublicKey.from_pem(KEY_PUBLIC_PKCS1)? == public
+    assert PublicKey.from_parts(hex(KEY_N).view_of(), hex("010001").view_of())? == public
+    assert PublicKey.from_pem(KEY_PUBLIC.replace("\n", "\r\n"))? == public
+}
+
+test "verification refuses another message, hash, key, scheme and any changed byte" {
+    let key = PublicKey.from_pem(KEY_PUBLIC)?
+    let sig = hex(SIG_256)
+    assert pkcs1_ok(key, .Sha256, "hello", sig.view_of())
+    assert !pkcs1_ok(key, .Sha256, "hellO", sig.view_of())
+    assert !pkcs1_ok(key, .Sha512, "hello", sig.view_of())
+    assert !pkcs1_ok(PublicKey.from_pem(KEY_OTHER_PUBLIC)?, .Sha256, "hello", sig.view_of())
+    assert !pss_ok(key, .Sha256, "hello", sig.view_of())
+    assert !pkcs1_ok(key, .Sha256, "hello", sig.view_of()[0..255])
+    assert !pkcs1_ok(key, .Sha256, "hello", "")
+    for at in [0u64, 1, 128, 255] {
+        let bad = sig.clone()
+        bad[at] = bad[at] ^ 0x01
+        assert !pkcs1_ok(key, .Sha256, "hello", bad.view_of())
+    }
+}
+
+test "PSS reads OpenSSL's signatures and its own, and takes one salt length" {
+    let key = PrivateKey.from_pem(KEY_PKCS8)?
+    defer key.wipe()
+    let public = key.public()
+    assert pss_ok(public, .Sha256, "hello", hex(PSS_256).view_of())
+    assert !pss_ok(public, .Sha256, "hello", hex(PSS_SALT_20).view_of())
+    let a = key.sign_pss(.Sha512, "hello", [1; 32])?
+    let b = key.sign_pss(.Sha512, "hello", [2; 32])?
+    assert a != b
+    assert pss_ok(public, .Sha512, "hello", a.view_of()) && pss_ok(public, .Sha512, "hello", b.view_of())
+    assert !pkcs1_ok(public, .Sha512, "hello", a.view_of())
+}
+
+test "a damaged key gives no signature" {
+    let key = PrivateKey.from_pem(KEY_PKCS8)?
+    let len = key.secret.len()
+    // A byte of n, then the last of n, e, p, q, dp, dq and q_inv, then of the four values kept for
+    // speed. `d` is the one number a signature does not use.
+    assert len == 2090
+    for at in [130u64, 257, 265, 777, 1033, 1289, 1545, 1801, 1937, 2073, 2081, 2089] {
+        let bytes: Vec<u8> = std.slice.to_vec(key.secret.view_of())
+        bytes[at] = bytes[at] ^ 0x01
+        let bad = PrivateKey { guard: WipeGuard { armed: 1 }, secret: std.bytes.Bytes.from_vec(move bytes) }
+        let refused = try {
+            let _ = bad.sign_pkcs1(.Sha256, "hello")?
+            false
+        } catch { BadSignature { .. } => true }
+        bad.wipe()
+        assert refused
+    }
+    key.wipe()
+}
+
+test "keys that are not usable are refused by reason" {
+    assert private_error(KEY_ENCRYPTED) == .Some(.EncryptedKey)
+    assert private_error(KEY_ENCRYPTED_OLD) == .Some(.EncryptedKey)
+    assert private_error(KEY_EC) == .Some(.UnsupportedKey)
+    assert private_error(KEY_1024) == .Some(.UnsupportedKey)
+    assert private_error(KEY_E3) == .Some(.UnsupportedKey)
+    assert public_error(KEY_EC_PUBLIC) == .Some(.UnsupportedKey)
+    // One kind of key in place of the other.
+    assert private_error(KEY_PUBLIC) == .Some(.BadPem)
+    assert public_error(KEY_PKCS8) == .Some(.BadPem)
+}
+
+test "a PEM text over the limit is refused, and one just under it is read" {
+    let room = KEY_MAX_PEM - KEY_PUBLIC.len()
+    assert public_error("$KEY_PUBLIC${"\n".repeat(room)}") == .None
+    assert public_error("$KEY_PUBLIC${"\n".repeat(room + 1)}") == .Some(.BadPem)
+    assert private_error("\n".repeat(KEY_MAX_PEM + 1)) == .Some(.BadPem)
+}
+
+test "broken PEM texts are refused" {
+    for bad in ["", "hello", "-----BEGIN PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----", "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----"] {
+        assert private_error(bad) == .Some(.BadPem)
+    }
+    assert private_error("${KEY_PKCS8}\n$KEY_PKCS8") == .Some(.BadPem)
+    assert private_error("${KEY_PKCS8}\nmore") == .Some(.BadPem)
+    assert private_error(KEY_PKCS8.replace("END PRIVATE", "END PUBLIC")) == .Some(.BadPem)
+}
+
+test "a key shows nothing of itself" {
+    let key = PrivateKey.from_pem(KEY_PKCS8)?
+    defer key.wipe()
+    assert std.text.show(key) == "<REDACTED>"
+}

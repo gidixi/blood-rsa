@@ -1,0 +1,306 @@
+/// EARLY and UNAUDITED. Do not use in production.
+///
+/// RSA keys and what is done with them. Two schemes: PKCS#1 v1.5 (`RS256`, `RS384`, `RS512` in JWT)
+/// and PSS (`PS256`, `PS384`, `PS512`). Keys come from PEM text, unencrypted.
+namespace rsa
+
+@derive(Eq, Show, Copy)
+pub enum KeyError {
+    /// Not one well-formed PEM block of a kind read here, broken contents, or over 64 KiB of text.
+    BadPem
+    /// The key is protected by a password.
+    EncryptedKey
+    /// Not an RSA key, outside 2048..=4096 bits (8192 for a public key), or numbers that do not fit.
+    UnsupportedKey
+}
+
+/// A signature does not verify, or could not be made with a damaged key.
+@derive(Eq, Show, Copy)
+pub struct BadSignature {}
+
+/// DER that is not canonical, at byte `at`.
+@derive(Eq, Show, Copy)
+priv struct BadDer { priv at: u64 }
+
+/// Makes the compiler refuse a private key that is dropped or copied without `wipe`.
+priv linear struct WipeGuard { priv armed: u8 }
+
+/// A private key. End its life with `wipe`, which clears it from memory: `defer key.wipe()`.
+pub struct PrivateKey { priv guard: WipeGuard, priv secret: std.bytes.Bytes }
+
+impl std.Show for PrivateKey {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// A public key: the modulus and the exponent, big-endian without leading zeros.
+@derive(Eq)
+pub struct PublicKey { priv n: Vec<u8>, priv e: Vec<u8> }
+
+/// Reads `PRIVATE KEY` (PKCS#8) or `RSA PRIVATE KEY` (PKCS#1). Every number is checked, the two
+/// primes included, so this takes much longer than a signature: read a key once and keep it.
+pub fn PrivateKey.from_pem(pem: [u8]) -> PrivateKey fails { KeyError } {
+    let parsed: (Vec<u8>, str) = key_pem(pem)?
+    defer std.crypto.Wipe.wipe_in_place(mut parsed.0)
+    try {
+        match parsed.1 {
+            "PRIVATE KEY" => key_pkcs8(parsed.0.view_of())?
+            "RSA PRIVATE KEY" => key_pkcs1(parsed.0.view_of())?
+            _ => fail KeyError.BadPem
+        }
+    } catch {
+        BadDer { .. } => fail KeyError.BadPem
+        err => fail err
+    }
+}
+
+/// Clears the key from memory and ends it.
+pub fn PrivateKey.wipe(move k: PrivateKey) {
+    k.secret.zeroize()
+    let PrivateKey { guard, .. } = k
+    let WipeGuard { armed: _ } = guard
+}
+
+pub fn PrivateKey.public(k: PrivateKey) -> PublicKey {
+    let secret: [u8] = k.secret.view_of()
+    PublicKey { n: std.slice.to_vec(rsa_secret_n(secret)), e: std.slice.to_vec(rsa_secret_e(secret)) }
+}
+
+/// Signs `msg` with PKCS#1 v1.5: `RS256` with `HashAlg.Sha256`. One message has one signature.
+///
+/// The blinding comes from the key and the message, so signing one message again repeats the very
+/// same computation. It does not hide the key from someone who measures power or radiation and can
+/// have one message signed many times: see SECURITY.md.
+pub fn PrivateKey.sign_pkcs1(k: PrivateKey, hash: HashAlg, msg: [u8]) -> Vec<u8> fails { BadSignature } {
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    let len: u64 = hash.len()
+    hash_into(hash, msg, mut digest[0..len])
+    let secret: [u8] = k.secret.view_of()
+    let blind: [u8; 32] = [0; 32]
+    defer zeroize_bytes(mut blind)
+    let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+    sha.update("rsa pkcs1 blind seed")
+    sha.update(secret)
+    sha.update(digest[0..len])
+    sha.finish_into_wipe(mut blind)
+    rsa_pkcs1_sign_secret(secret, hash, digest[0..len], blind)?
+}
+
+/// Signs `msg` with PSS, with a salt as long as the digest: `PS256` with `HashAlg.Sha256`. `seed`
+/// must be 32 fresh random bytes, from `std.sys.Random` for example.
+pub fn PrivateKey.sign_pss(k: PrivateKey, hash: HashAlg, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { BadSignature } {
+    let digest: [u8; 64] = [0; 64]
+    let salt: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    defer zeroize_bytes(mut salt)
+    let len: u64 = hash.len()
+    hash_into(hash, msg, mut digest[0..len])
+    rsa_pss_salt_into(seed, hash, digest[0..len], mut salt[0..len])
+    rsa_pss_sign_secret(k.secret.view_of(), hash, digest[0..len], salt[0..len], seed)?
+}
+
+/// Reads `PUBLIC KEY` (SubjectPublicKeyInfo) or `RSA PUBLIC KEY` (PKCS#1).
+pub fn PublicKey.from_pem(pem: [u8]) -> PublicKey fails { KeyError } {
+    let parsed: (Vec<u8>, str) = key_pem(pem)?
+    let der: [u8] = parsed.0.view_of()
+    try {
+        let top: DerReader = der_reader(der)
+        match parsed.1 {
+            "PUBLIC KEY" => {
+                let seq: DerItem = der_expect(mut top, der, DER_SEQUENCE)?
+                der_finish(top)?
+                let fields: DerReader = der_enter(top, seq)?
+                key_algorithm(mut fields, der)?
+                let bits: DerBits = der_bits(der, der_expect(mut fields, der, DER_BIT_STRING)?)?
+                der_finish(fields)?
+                if bits.unused != 0 { fail KeyError.BadPem }
+                key_public(der_over(fields, bits.bytes)?, der)?
+            }
+            "RSA PUBLIC KEY" => key_public(top, der)?
+            _ => fail KeyError.BadPem
+        }
+    } catch {
+        BadDer { .. } => fail KeyError.BadPem
+        err => fail err
+    }
+}
+
+/// A key from its two numbers, big-endian: the `n` and `e` of a JWK once decoded from base64url.
+pub fn PublicKey.from_parts(n: [u8], e: [u8]) -> PublicKey fails { KeyError } {
+    if !rsa_key_ok(n, e) { fail KeyError.UnsupportedKey }
+    PublicKey { n: std.slice.to_vec(n), e: std.slice.to_vec(e) }
+}
+
+pub fn PublicKey.modulus(k: PublicKey) -> [u8] { k.n.view_of() }
+
+pub fn PublicKey.exponent(k: PublicKey) -> [u8] { k.e.view_of() }
+
+/// Fails unless `sig` is the PKCS#1 v1.5 signature of `msg`.
+pub fn PublicKey.verify_pkcs1(k: PublicKey, hash: HashAlg, msg: [u8], sig: [u8]) fails { BadSignature } {
+    let digest: [u8; 64] = [0; 64]
+    hash_into(hash, msg, mut digest[0..hash.len()])
+    rsa_pkcs1_verify(k.n.view_of(), k.e.view_of(), hash, digest[0..hash.len()], sig)?
+}
+
+/// Fails unless `sig` is a PSS signature of `msg` with a salt as long as the digest.
+pub fn PublicKey.verify_pss(k: PublicKey, hash: HashAlg, msg: [u8], sig: [u8]) fails { BadSignature } {
+    let digest: [u8; 64] = [0; 64]
+    hash_into(hash, msg, mut digest[0..hash.len()])
+    rsa_pss_verify(k.n.view_of(), k.e.view_of(), hash, digest[0..hash.len()], sig)?
+}
+
+/// The longest PEM text read, far above any key taken here: it bounds memory, and it keeps the DER
+/// under the 4 GiB that `der_reader` requires.
+priv const KEY_MAX_PEM: u64 = 65536
+
+/// The contents of the only block of `pem`, and its label.
+priv fn key_pem(pem: [u8]) -> (Vec<u8>, str) fails { KeyError } {
+    if pem.len > KEY_MAX_PEM { fail KeyError.BadPem }
+    let found: Option<str> = .None
+    // Reserved once: a buffer that grows would leave copies of the key behind.
+    let text = std.bytes.Bytes.with_capacity(pem.len)
+    defer text.zeroize()
+    let at: u64 = 0
+    while at < pem.len {
+        let line = pem_line(pem, at)
+        at = line.next
+        if line.from == line.to { continue }
+        if found is .Some(_) { fail KeyError.BadPem }
+        let .Some(label) = pem_label(pem, line, PEM_BEGIN) else { fail KeyError.BadPem }
+        let name: str = std.text.from_utf8_slice(pem[label.from..label.to]) catch { _ => fail KeyError.BadPem }
+        if name == "ENCRYPTED PRIVATE KEY" { fail KeyError.EncryptedKey }
+        found = .Some(name)
+        at = pem_block(pem, at, label, true, mut text)?
+    }
+    let .Some(name) = found else { fail KeyError.BadPem }
+    if text.is_empty() { fail KeyError.BadPem }
+    // The headers of an old password-protected key. Neither `:` nor `-` is base64.
+    if text.view_of()[0..std.num.min<u64>(text.len(), 10)].eq("Proc-Type:") { fail KeyError.EncryptedKey }
+    let der = std.buf.new<u8>()
+    try {
+        let _ = std.enc.base64_decode(text.view_of(), std.enc.Base64.Standard, mut der)?
+    } catch {
+        std.Malformed { .. } => {
+            let part: Vec<u8> = Vec { items: der }
+            std.crypto.Wipe.wipe_in_place(mut part)
+            fail KeyError.BadPem
+        }
+    }
+    (Vec { items: der }, name)
+}
+
+/// AlgorithmIdentifier of rsaEncryption (RFC 3279 §2.3.1), its NULL parameters present or not.
+priv fn key_algorithm(mut fields: DerReader, der: [u8]) fails { BadDer, KeyError } {
+    let item: DerItem = der_expect(mut fields, der, DER_SEQUENCE)?
+    let alg: DerReader = der_enter(fields, item)?
+    let oid: DerItem = der_expect(mut alg, der, DER_OID)?
+    if !span_bytes(der, der_oid(der, oid)?).eq([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]) { fail KeyError.UnsupportedKey }
+    if !der_done(alg) { der_null(der, der_expect(mut alg, der, DER_NULL)?)? }
+    der_finish(alg)?
+}
+
+/// RSAPublicKey (RFC 8017 §A.1.1), all of what `outer` holds.
+priv fn key_public(outer: DerReader, der: [u8]) -> PublicKey fails { BadDer, KeyError } {
+    let r: DerReader = outer
+    let seq: DerItem = der_expect(mut r, der, DER_SEQUENCE)?
+    der_finish(r)?
+    let fields: DerReader = der_enter(r, seq)?
+    let n: std.bytes.Span = der_uint(der, der_expect(mut fields, der, DER_INTEGER)?)?
+    let e: std.bytes.Span = der_uint(der, der_expect(mut fields, der, DER_INTEGER)?)?
+    der_finish(fields)?
+    PublicKey.from_parts(span_bytes(der, n), span_bytes(der, e))?
+}
+
+/// Walks a DER TLV recursively (bounded by `DER_MAX_DEPTH` via `der_enter`) so nested
+/// attribute values cannot smuggle malformed lengths, tags or truncated children past `next`.
+priv fn key_check_der(r: DerReader, der: [u8], item: DerItem) fails { BadDer } {
+    if (item.tag & 0x20) != 0 {
+        let inner: DerReader = der_enter(r, item)?
+        while !der_done(inner) {
+            let child: DerItem = der_next(mut inner, der)?
+            key_check_der(inner, der, child)?
+        }
+    }
+}
+
+/// Validates RFC 5958 §2 `[0] IMPLICIT Attributes` (`SET OF Attribute`): each entry must be
+/// `SEQUENCE { attrType OBJECT IDENTIFIER, attrValues SET OF AttributeValue }` with no trailing
+/// bytes and every attribute value checked via `key_check_der` (bounded by `DER_MAX_DEPTH`).
+priv fn key_pkcs8_attrs(r: DerReader, der: [u8], item: DerItem) fails { BadDer } {
+    let attrs: DerReader = der_enter(r, item)?
+    while !der_done(attrs) {
+        let attr: DerItem = der_expect(mut attrs, der, DER_SEQUENCE)?
+        let fields: DerReader = der_enter(attrs, attr)?
+        let _oid: std.bytes.Span = der_oid(der, der_expect(mut fields, der, DER_OID)?)?
+        let values: DerItem = der_expect(mut fields, der, DER_SET)?
+        key_check_der(fields, der, values)?
+        der_finish(fields)?
+    }
+}
+
+/// OneAsymmetricKey (RFC 5958 §2), version 1 or 2. A public key inside must match the private one.
+priv fn key_pkcs8(der: [u8]) -> PrivateKey fails { BadDer, KeyError } {
+    let top: DerReader = der_reader(der)
+    let seq: DerItem = der_expect(mut top, der, DER_SEQUENCE)?
+    der_finish(top)?
+    let fields: DerReader = der_enter(top, seq)?
+    let version: u64 = der_u64(der, der_expect(mut fields, der, DER_INTEGER)?)?
+    if version > 1 { fail KeyError.BadPem }
+    key_algorithm(mut fields, der)?
+    let private: DerItem = der_expect(mut fields, der, DER_OCTET_STRING)?
+    if der_peek(fields, der) == .Some(der_context(0, true)) { key_pkcs8_attrs(fields, der, der_next(mut fields, der)?)? }
+    let public: Option<PublicKey> = .None
+    if version == 1 && der_peek(fields, der) == .Some(der_context(1, false)) {
+        let bits: DerBits = der_bits(der, der_next(mut fields, der)?)?
+        if bits.unused != 0 { fail KeyError.BadPem }
+        public = .Some(key_public(der_over(fields, bits.bytes)?, der)?)
+    }
+    der_finish(fields)?
+    let key: PrivateKey = key_pkcs1(span_bytes(der, private.body))?
+    if public is .Some(p) && p != key.public() {
+        key.wipe()
+        fail KeyError.UnsupportedKey
+    }
+    key
+}
+
+/// RSAPrivateKey (RFC 8017 §A.1.2) of two primes.
+priv fn key_pkcs1(der: [u8]) -> PrivateKey fails { BadDer, KeyError } {
+    let top: DerReader = der_reader(der)
+    let seq: DerItem = der_expect(mut top, der, DER_SEQUENCE)?
+    der_finish(top)?
+    let fields: DerReader = der_enter(top, seq)?
+    if der_u64(der, der_expect(mut fields, der, DER_INTEGER)?)? != 0 { fail KeyError.UnsupportedKey }
+    let part: [std.bytes.Span; 8] = [std.bytes.Span { off: 0, len: 0 }; 8]
+    for i: u64 in 0..8 { part[i] = der_uint(der, der_expect(mut fields, der, DER_INTEGER)?)? }
+    der_finish(fields)?
+    key_from_numbers(
+        span_bytes(der, part[0]), span_bytes(der, part[1]), span_bytes(der, part[2]), span_bytes(der, part[3]),
+        span_bytes(der, part[4]), span_bytes(der, part[5]), span_bytes(der, part[6]), span_bytes(der, part[7]),
+    )?
+}
+
+/// Checks the numbers and packs them in the one buffer that `wipe` clears; see `rsa_secret_k`.
+priv fn key_from_numbers(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8]) -> PrivateKey fails { KeyError } {
+    let cache = std.bytes.Bytes.new()
+    defer cache.zeroize()
+    if !rsa_private_validate(n, e, d, p, q, dp, dq, q_inv, mut cache) { fail KeyError.UnsupportedKey }
+    let k: u64 = n.len
+    let secret = std.bytes.Bytes.with_capacity(rsa_secret_len(k))
+    secret.push_u16_be(k.to_u16())
+    secret.push_bytes(n)
+    key_push_slot(mut secret, e, 8)
+    key_push_slot(mut secret, d, k)
+    key_push_slot(mut secret, p, k)
+    key_push_slot(mut secret, q, k)
+    key_push_slot(mut secret, dp, k)
+    key_push_slot(mut secret, dq, k)
+    key_push_slot(mut secret, q_inv, k)
+    secret.push_bytes(cache.view_of())
+    PrivateKey { guard: WipeGuard { armed: 1 }, secret }
+}
+
+priv fn key_push_slot(mut out: std.bytes.Bytes, value: [u8], len: u64) {
+    for _ in value.len..len { out.push_byte(0) }
+    out.push_bytes(value)
+}

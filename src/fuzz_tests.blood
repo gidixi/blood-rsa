@@ -1,0 +1,261 @@
+/// Random damage to DER and PEM. `blood test` runs a few hundred cases; for a longer search, with
+/// the time for each test:
+///   blood test src/fuzz_tests.blood --fuzz 60s
+/// What a reader accepts is written again by the small encoder below, which shares no code with
+/// it, and must come out the same: one key has one DER, and nothing else is read as that key.
+namespace rsa
+
+priv const FUZZ_RSA_ALGORITHM: str = "300d06092a864886f70d0101010500"
+priv const FUZZ_RSA_ALGORITHM_NO_NULL: str = "300b06092a864886f70d010101"
+
+/// One DER value: the identifier, the shortest length, the contents.
+priv fn fuzz_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    if body.len < 128 {
+        out.push(body.len.to_u8())
+    } else {
+        let size: u64 = 1
+        while body.len >> (8 * size) != 0 { size += 1 }
+        out.push((0x80 | size).to_u8())
+        for i in 0..size { out.push(((body.len >> (8 * (size - 1 - i))) & 0xff).to_u8()) }
+    }
+    for b in body { out.push(b) }
+    out
+}
+
+priv fn fuzz_join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    for x in b { out.push(x) }
+    out
+}
+
+/// A non-negative INTEGER from a magnitude without leading zeros.
+priv fn fuzz_uint(magnitude: [u8]) -> Vec<u8> {
+    if magnitude[0] >= 0x80 { fuzz_tlv(0x02, fuzz_join([0u8], magnitude)) } else { fuzz_tlv(0x02, magnitude) }
+}
+
+/// The PEM text of `der` without any blank or line end.
+priv fn fuzz_pem_squeezed(label: str, der: [u8]) -> str {
+    let name = label.replace(" ", "")
+    "-----BEGIN$name-----${std.enc.base64_str(der, .Standard)}-----END$name-----"
+}
+
+priv fn fuzz_pem(label: str, der: [u8]) -> str {
+    let text = std.enc.base64_str(der, .Standard)
+    let out = "-----BEGIN $label-----\n"
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min<u64>(at + 64, text.len())
+        out.push(text[at..end])
+        out.push("\n")
+        at = end
+    }
+    out.push("-----END $label-----\n")
+    out
+}
+
+priv fn fuzz_squeeze(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in text { if b != ' ' && b != '\t' && b != '\r' && b != '\n' { out.push(b) } }
+    out
+}
+
+/// Whether `text` is one of the texts that may be read as `key`.
+priv fn fuzz_is_text_of(text: [u8], key: PublicKey) -> bool {
+    let numbers = fuzz_tlv(0x30, fuzz_join(fuzz_uint(key.modulus()), fuzz_uint(key.exponent())))
+    let bits = fuzz_tlv(0x03, fuzz_join([0u8], numbers))
+    let got = fuzz_squeeze(text)
+    if got.view_of().eq(fuzz_pem_squeezed("RSA PUBLIC KEY", numbers)) { return true }
+    for algorithm in [FUZZ_RSA_ALGORITHM, FUZZ_RSA_ALGORITHM_NO_NULL] {
+        let der = fuzz_tlv(0x30, fuzz_join(hex(algorithm), bits))
+        if got.view_of().eq(fuzz_pem_squeezed("PUBLIC KEY", der)) { return true }
+    }
+    false
+}
+
+/// A few changes to `data`: a bit, a byte that matters to a reader, a cut, a repeat, an insertion.
+priv fn fuzz_damage(data: [u8], telling: [u8], mut t: std.Tape) -> Vec<u8> {
+    let out = data.to_vec()
+    for _ in 0..t.pick(4) {
+        if out.is_empty() { return out }
+        // Half of the changes go to the start, where the structure is.
+        let near = if t.bool() { std.num.min<u64>(out.len(), 48) } else { out.len() }
+        let at = t.pick(near)
+        match t.pick(6) {
+            0 => out[at] = out[at] ^ (1u8 << t.pick(8).to_u8())
+            1 => out[at] = telling[t.pick(telling.len)]
+            2 => out[at] = t.pick(256).to_u8()
+            3 => out = out.slice(0, at)
+            4 => {
+                let end = std.num.min<u64>(at + 1 + t.pick(70), out.len())
+                out = fuzz_join(out.slice(0, end), out.slice(at, out.len()))
+            }
+            _ => {
+                let rest = out.slice(at, out.len())
+                out = out.slice(0, at)
+                out.push(telling[t.pick(telling.len)])
+                out = fuzz_join(out, rest)
+            }
+        }
+    }
+    out
+}
+
+/// `data` when `on`, else nothing.
+priv fn fuzz_when(on: bool, data: [u8]) -> Vec<u8> { if on { data.to_vec() } else { [] } }
+
+/// `text` with one more line somewhere: first, last or between two others.
+priv fn fuzz_add_line(text: str, mut t: std.Tape) -> str {
+    let lines = text.trim().split("\n")
+    let extra = ["x", "AAAA", "-----", "Comment: x", "\u{feff}", "-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----", " \t"]
+    let at = match t.pick(3) { 0 => 0, 1 => lines.len(), _ => t.pick(lines.len() + 1) }
+    let out = ""
+    for i in 0..=lines.len() {
+        if i == at {
+            out.push(extra[t.pick(extra.len())])
+            out.push("\n")
+        }
+        if i < lines.len() {
+            out.push(lines[i])
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// `fuzz_tlv` with one length octet too many, which DER forbids and BER allows.
+priv fn fuzz_tlv_padded(tag: u8, body: [u8]) -> Vec<u8> {
+    let good = fuzz_tlv(tag, body)
+    let out: Vec<u8> = [tag]
+    if body.len < 128 {
+        out.push(0x81)
+    } else {
+        out.push(good[1] + 1)
+        out.push(0)
+    }
+    let from: u64 = if body.len < 128 { 1 } else { 2 }
+    fuzz_join(out, good.slice(from, good.len()))
+}
+
+/// A random value, nested at most `room` deep, with contents that are often wrong for its tag.
+/// With `loose`, a length here and there is not the shortest.
+priv fn fuzz_value(room: u64, loose: bool, mut t: std.Tape) -> Vec<u8> {
+    if room > 0 && t.pick(3) == 0 {
+        let body: Vec<u8> = []
+        for _ in 0..t.pick(4) { body = fuzz_join(body, fuzz_value(room - 1, loose, mut t)) }
+        let tag = [0x30u8, 0x31, 0xa0, 0xa1][t.pick(4)]
+        return if loose && t.pick(4) == 0 { fuzz_tlv_padded(tag, body) } else { fuzz_tlv(tag, body) }
+    }
+    let tag = [0x02u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x80, 0x81][t.pick(8)]
+    let body: Vec<u8> = []
+    let len = [0u64, 1, 2, 3, 9, 127, 128, 256][t.pick(8)]
+    for _ in 0..len { body.push([0u8, 1, 7, 8, 0x7f, 0x80, 0xff][t.pick(7)]) }
+    if loose && t.pick(4) == 0 { fuzz_tlv_padded(tag, body) } else { fuzz_tlv(tag, body) }
+}
+
+/// Reads every value of `r` and those inside, and answers how many. Each must be what the encoder
+/// writes for its tag and contents, and each decoder must keep to X.690 on it.
+priv fn fuzz_walk(src: [u8], from: DerReader) -> u64 fails { BadDer } {
+    let r = from
+    let count: u64 = 0
+    while !der_done(r) {
+        let item = der_next(mut r, src)?
+        count += 1
+        let start = item.whole.off.to_u64()
+        let body = span_bytes(src, item.body)
+        assert item.body.off.to_u64() + body.len == start + item.whole.len.to_u64()
+        assert fuzz_tlv(item.tag, body).view_of().eq(span_bytes(src, item.whole))
+        let minimal = body.len == 1 || (body.len > 1 && !(body[0] == 0 && body[1] < 0x80) && !(body[0] == 0xff && body[1] >= 0x80))
+        assert (try der_int(src, item)).is_ok() == minimal
+        assert (try der_uint(src, item)).is_ok() == (minimal && body[0] < 0x80)
+        if (try der_uint(src, item)) is .Ok(m) {
+            assert fuzz_tlv(0x02, body).view_of().eq(fuzz_uint(span_bytes(src, m)).view_of())
+        }
+        if (try der_u64(src, item)) is .Ok(v) {
+            let want: u64 = 0
+            for b in body { want = (want << 8) | b.to_u64() }
+            assert v == want
+        }
+        assert (try der_null(src, item)).is_ok() == (body.len == 0)
+        if (try der_bits(src, item)) is .Ok(bits) {
+            assert bits.unused == body[0] && bits.unused < 8
+            assert bits.bytes.len.to_u64() == body.len - 1
+        }
+        if (try der_oid(src, item)) is .Ok(_) {
+            assert body.len > 0 && body[0] != 0x80 && body[body.len - 1] < 0x80
+        }
+        if (item.tag & 0x20) != 0 { count += fuzz_walk(src, der_enter(r, item)?)? }
+    }
+    count
+}
+
+test "fuzz: DER that is read is the DER its values encode to" (_seed: u64, mut t: std.Tape) {
+    let telling: [u8; 12] = [0x00, 0x01, 0x02, 0x03, 0x05, 0x06, 0x30, 0x7f, 0x80, 0x81, 0x82, 0xff]
+    let read: u64 = 0
+    for _ in 0..40 {
+        let whole = fuzz_value(4, false, mut t)
+        // Undamaged, all of it is read: a reader that refused everything would pass the rest.
+        read += fuzz_walk(whole, der_reader(whole))?
+        let near = fuzz_damage(whole, telling, mut t)
+        let _ = try fuzz_walk(near, der_reader(near))
+        let loose = fuzz_value(4, true, mut t)
+        let _ = try fuzz_walk(loose, der_reader(loose))
+    }
+    assert read >= 40
+}
+
+test "fuzz: a public PEM text that is read is a text of that key" (_seed: u64, mut t: std.Tape) {
+    let telling = "\n\r\t -=+/:_AZaz09\u{0}\u{feff}"
+    for text in [KEY_PUBLIC, KEY_PUBLIC_PKCS1] {
+        assert fuzz_is_text_of(text, PublicKey.from_pem(text)?)
+        for _ in 0..12 {
+            let near = fuzz_damage(text, telling, mut t)
+            if (try PublicKey.from_pem(near)) is .Ok(key) { assert fuzz_is_text_of(near, key) }
+            let lined = fuzz_add_line(text, mut t)
+            if (try PublicKey.from_pem(lined)) is .Ok(key) { assert fuzz_is_text_of(lined, key) }
+        }
+    }
+}
+
+test "fuzz: a public key with a value too many is refused" (_seed: u64, mut t: std.Tape) {
+    let key = PublicKey.from_pem(KEY_PUBLIC)?
+    for _ in 0..12 {
+        // Every length is right: only the reader's own end checks see the extra value.
+        let extra = fuzz_value(1, false, mut t)
+        let place = t.pick(5)
+        let two = fuzz_join(fuzz_uint(key.modulus()), fuzz_uint(key.exponent()))
+        let numbers = fuzz_join(fuzz_tlv(0x30, fuzz_join(two, fuzz_when(place == 0, extra))), fuzz_when(place == 1, extra))
+        assert public_error(fuzz_pem("RSA PUBLIC KEY", numbers)).is_none() == (place > 1)
+        let bits = fuzz_tlv(0x03, fuzz_join([0u8], numbers))
+        let whole = fuzz_join(fuzz_tlv(0x30, fuzz_join(fuzz_join(hex(FUZZ_RSA_ALGORITHM), bits), fuzz_when(place == 2, extra))), fuzz_when(place == 3, extra))
+        assert public_error(fuzz_pem("PUBLIC KEY", whole)).is_none() == (place == 4)
+    }
+}
+
+test "fuzz: damaged DER of a public key is refused or is another key's own" (_seed: u64, mut t: std.Tape) {
+    let telling: [u8; 10] = [0x00, 0x01, 0x02, 0x03, 0x05, 0x30, 0x7f, 0x80, 0x82, 0xff]
+    for text in [KEY_PUBLIC, KEY_PUBLIC_PKCS1] {
+        let parsed: (Vec<u8>, str) = key_pem(text)?
+        for _ in 0..12 {
+            let near = fuzz_pem(parsed.1, fuzz_damage(parsed.0, telling, mut t))
+            if (try PublicKey.from_pem(near)) is .Ok(key) { assert fuzz_is_text_of(near, key) }
+        }
+    }
+}
+
+test "fuzz: damaged DER of a private key is refused or is still that key" (_seed: u64, mut t: std.Tape) {
+    let telling: [u8; 10] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x30, 0x80, 0x82, 0xa0]
+    for text in [KEY_PKCS8, KEY_PKCS1] {
+        let parsed: (Vec<u8>, str) = key_pem(text)?
+        for _ in 0..6 {
+            let near = fuzz_damage(parsed.0, telling, mut t)
+            // The key itself is read by other tests, and slowly.
+            if near.view_of().eq(parsed.0.view_of()) { continue }
+            if (try PrivateKey.from_pem(fuzz_pem(parsed.1, near))) is .Ok(key) {
+                let public = key.public()
+                key.wipe()
+                assert is_hex(public.modulus(), KEY_N)
+            }
+        }
+    }
+}

@@ -1,0 +1,78 @@
+/// The SHA-2 a signature is made over, and the small byte helpers of the package.
+namespace rsa
+
+@derive(Eq, Show, Copy)
+pub enum HashAlg { Sha256, Sha384, Sha512 }
+
+/// Digest bytes (FIPS 180-4 §1).
+pub fn HashAlg.len(h: HashAlg) -> u64 {
+    match h {
+        HashAlg.Sha256 => 32
+        HashAlg.Sha384 => 48
+        HashAlg.Sha512 => 64
+    }
+}
+
+/// The digest of `data` under `alg`, in one call, padded in place before wiping stack state.
+@inline
+priv fn hash_into(alg: HashAlg, data: [u8], mut out: [u8]) requires out.len == alg.len() {
+    match alg {
+        HashAlg.Sha256 => std.crypto.sha256_into(data, mut out)
+        HashAlg.Sha384 => std.crypto.sha384_into(data, mut out)
+        HashAlg.Sha512 => std.crypto.sha512_into(data, mut out)
+    }
+}
+
+/// HKDF-Extract (RFC 5869 §2.2): PRK = HMAC-Hash(salt, IKM). An empty `salt` stands for
+/// `alg.len()` zero bytes (delegates to `std.crypto.hkdf_sha*_extract_into`).
+@inline
+priv fn hkdf_extract(alg: HashAlg, salt: [u8], ikm: [u8], mut prk: [u8]) requires prk.len == alg.len() {
+    match alg {
+        HashAlg.Sha256 => std.crypto.hkdf_sha256_extract_into(salt, ikm, mut prk)
+        HashAlg.Sha384 => std.crypto.hkdf_sha384_extract_into(salt, ikm, mut prk)
+        HashAlg.Sha512 => std.crypto.hkdf_sha512_extract_into(salt, ikm, mut prk)
+    }
+}
+
+/// Traps if the `okm.len <= 255 * alg.len()` precondition were ever bypassed.
+@cold
+priv fn hk_len_ok(ok: bool) requires ok { () }
+
+/// HKDF-Expand (RFC 5869 §2.3): fills `okm`, whose length is L, with
+/// T(1) || T(2) || .., T(i) = HMAC-Hash(PRK, T(i-1) || info || i)
+/// (delegates to `std.crypto.hkdf_sha*_expand_into`).
+@inline
+priv fn hkdf_expand(alg: HashAlg, prk: [u8], info: [u8], mut okm: [u8]) requires okm.len <= 255 * alg.len() {
+    try {
+        match alg {
+            HashAlg.Sha256 => std.crypto.hkdf_sha256_expand_into(prk, info, mut okm)?
+            HashAlg.Sha384 => std.crypto.hkdf_sha384_expand_into(prk, info, mut okm)?
+            HashAlg.Sha512 => std.crypto.hkdf_sha512_expand_into(prk, info, mut okm)?
+        }
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => hk_len_ok(false)
+    }
+}
+
+/// Overwrites `b` with zeros using a volatile memset (`std.mem.volatile_zero`) that LLVM cannot
+/// eliminate as a dead store.
+priv fn zeroize_bytes(mut b: [u8]) {
+    std.mem.volatile_zero(mut b)
+}
+
+@inline
+priv fn be64(d: [u8], at: u64) -> u64 requires at + 8 <= d.len {
+    std.bytes.load_u64_be(d, at)
+}
+
+/// Variable-width big-endian unsigned integer (`0..=8` bytes) starting at `at`.
+priv fn be_uint(d: [u8], at: u64, n: u64) -> u64 requires n <= 8 && at + n <= d.len {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | d[at + i].to_u64() }
+    v
+}
+
+/// The bytes of `s` that `src` holds; a range past the end of `src` traps `bounds_check`.
+priv fn span_bytes(src: [u8], s: std.bytes.Span) -> [u8] {
+    src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]
+}

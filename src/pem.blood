@@ -1,0 +1,64 @@
+/// Reads one key out of a PEM text (RFC 7468), strictly: nothing but blank lines around the block.
+namespace rsa
+
+/// The two leads of an encapsulation boundary, and the dashes that close one (RFC 7468 §2). They
+/// are matched byte for byte.
+priv const PEM_BEGIN: str = "-----BEGIN "
+priv const PEM_END: str = "-----END "
+priv const PEM_DASHES: str = "-----"
+
+/// One line of a PEM text: `pem[from..to]` is the line without its ending or the blanks before
+/// it, and `next` is where the line after it starts.
+@derive(Copy)
+priv struct PemLine { priv from: u64, priv to: u64, priv next: u64 }
+
+/// The label of a boundary, as the range of the PEM text between its lead and its dashes.
+@derive(Copy)
+priv struct PemLabel { priv from: u64, priv to: u64 }
+
+/// The line that starts at `at`. A line ends at CR or LF (RFC 7468 §3), so CRLF reads as a line
+/// and an empty one, and an empty line is nothing to any reader here.
+@inline
+priv fn pem_line(pem: [u8], at: u64) -> PemLine {
+    let eol: u64 = std.bytes.find_byte2(pem, at, pem.len, 0x0a, 0x0d)
+    let to: u64 = eol
+    while to > at && (pem[to - 1] == 0x20 || pem[to - 1] == 0x09) { to = to - 1 }
+    PemLine { from: at, to, next: if eol < pem.len { eol + 1 } else { eol } }
+}
+
+/// The label of `line` when it is a boundary that starts with `lead`, `PEM_BEGIN` or `PEM_END`.
+@inline
+priv fn pem_label(pem: [u8], line: PemLine, lead: [u8]) -> Option<PemLabel> {
+    let from: u64 = line.from + lead.len
+    if line.to < from + PEM_DASHES.len { return .None }
+    let to: u64 = line.to - PEM_DASHES.len
+    if !std.bytes.eq(pem[line.from..from], lead) || !std.bytes.eq(pem[to..line.to], PEM_DASHES) { return .None }
+    Option.Some { value: PemLabel { from, to } }
+}
+
+/// Reads the lines of the block labelled `label` from `at`, the line after its BEGIN, to its END
+/// line, and answers where the text goes on after that. With `keep`, appends what the lines
+/// between hold to `text`, blanks dropped: the block's base64.
+priv fn pem_block(pem: [u8], at: u64, label: PemLabel, keep: bool, mut text: std.bytes.Bytes) -> u64 fails { KeyError } {
+    let next: u64 = at
+    while next < pem.len {
+        let line: PemLine = pem_line(pem, next)
+        next = line.next
+        if pem_label(pem, line, PEM_END) is .Some(end) {
+            if !std.bytes.eq(pem[label.from..label.to], pem[end.from..end.to]) { fail KeyError.BadPem }
+            return next
+        }
+        if keep && line.from < line.to {
+            let ws: u64 = std.bytes.find_byte2(pem, line.from, line.to, 0x20, 0x09)
+            if ws == line.to {
+                text.push_bytes(pem[line.from..line.to])
+            } else {
+                text.push_bytes(pem[line.from..ws])
+                for i in (ws + 1)..line.to {
+                    if pem[i] != 0x20 && pem[i] != 0x09 { text.push_byte(pem[i]) }
+                }
+            }
+        }
+    }
+    fail KeyError.BadPem
+}

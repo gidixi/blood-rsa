@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1' # Mondays: the same, with a long fuzzing run
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # To move to another release, change all of these together: the archives' digests are in its
+  # SHA256SUMS.txt, the commit is its tag's, and the last is the digest of its install.ps1.
+  BLOOD_VERSION: 0.0.27
+  BLOOD_COMMIT: 635fdfc3b31d20361847ba01d5da6d3fd8193937
+  BLOOD_SHA256_LINUX: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+  BLOOD_SHA256_WINDOWS: 38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051
+  INSTALLER_SHA256: f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          archive="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive"
+          echo "$BLOOD_SHA256_LINUX  $archive" | sha256sum -c -
+          tar -xzf "$archive"
+          ./blood --version
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - name: Wycheproof
+        run: blood run rsa_wycheproof.main -- wycheproof/vectors
+      - name: Against Node's OpenSSL
+        run: |
+          blood build rsa_cross.main -o cross/rsa-cross
+          node cross/run.mjs cross/rsa-cross 6
+      - name: Long fuzzing
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: blood test src/fuzz_tests.blood --fuzz 120s
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          # The installer checks the archive against the digest, and keeps the file times that let the
+          # compiler trust its own standard library.
+          $installer = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          curl.exe -fsSL --retry 3 -o $installer "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "download failed ($LASTEXITCODE)" }
+          $got = (Get-FileHash -Algorithm SHA256 $installer).Hash
+          if ($got -ne $env:INSTALLER_SHA256) { throw "install.ps1 has SHA-256 $got" }
+          pwsh -NoProfile -File $installer -Version $env:BLOOD_VERSION -ExpectedSha256 $env:BLOOD_SHA256_WINDOWS -InstallRoot $root -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "install failed ($LASTEXITCODE)" }
+          & "$root\bin\blood.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "blood does not start ($LASTEXITCODE)" }
+          "$root\bin" >> $env:GITHUB_PATH
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - name: Wycheproof
+        run: blood run rsa_wycheproof.main -- wycheproof/vectors
+      - name: Against Node's OpenSSL
+        run: |
+          blood build rsa_cross.main -o cross/rsa-cross.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node cross/run.mjs cross/rsa-cross.exe 6
+          exit $LASTEXITCODE

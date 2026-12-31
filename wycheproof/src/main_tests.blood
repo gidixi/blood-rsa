@@ -1,0 +1,15 @@
+namespace rsa_wycheproof
+
+test "a changed file is refused by its digest" {
+    let got = run_suite(SUITES[0], "{}")
+    assert got.passed == 0
+    assert got.wrong.len() == 1
+}
+
+test "only a missing NULL may be acceptable, and it is to be refused" {
+    assert wanted(Case { result: "valid" }) == .Some(true)
+    assert wanted(Case { result: "invalid" }) == .Some(false)
+    assert wanted(Case { result: "acceptable", flags: ["MissingNull"] }) == .Some(false)
+    assert wanted(Case { result: "acceptable", flags: ["MissingNull", "Other"] }) == .None
+    assert wanted(Case { result: "maybe" }) == .None
+}
