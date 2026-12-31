@@ -14,7 +14,7 @@ dependency and no capability.
 ## Install
 
 ```sh
-blood pkg add github:gidixi/blood-rsa@v0.1.0
+blood pkg add github:gidixi/blood-rsa@v0.1.0 --name rsa
 ```
 
 Tested with Blood 0.0.27 on Linux and Windows, x86-64. Blood is pre-alpha: another version may need changes here.
